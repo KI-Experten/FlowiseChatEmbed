@@ -10,6 +10,7 @@ type Props = {
   message: MessageType;
   chatflowid: string;
   chatId: string;
+  preserveLegacyChatId?: boolean;
   leadsConfig?: LeadsConfig;
   apiHost?: string;
   showAvatar?: boolean;
@@ -63,7 +64,7 @@ export const LeadCaptureBubble = (props: Props) => {
       });
 
       if (result.data) {
-        setLocalStorageChatflow(props.chatflowid, props.chatId, {
+        setLocalStorageChatflow(props.chatflowid, props.preserveLegacyChatId ? '' : props.chatId, {
           lead: {
             name: leadName(),
             email: leadEmail(),

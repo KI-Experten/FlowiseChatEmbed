@@ -6,8 +6,8 @@ This fork extends the existing Flowise embed rather than replacing the Predictio
 - **Desktop:** A toggleable left sidebar listing conversations. In floating mode, opening the sidebar expands the chat window.
 - **Mobile (up to 640px):** Full-screen conversation view; the history button opens a full-screen conversation list with a close button.
 - **New chat:** A fresh Flowise `chatId` and empty conversation, without affecting previously saved chats.
-- **Conversation history:** Stored per chatflow in browser `localStorage` under `<chatflowid>_EXTERNAL_THREADS_V1`. The current Flowise session continues to use the existing `<chatflowid>_EXTERNAL` storage format.
-- **Migration:** Existing single-session history is imported on first use if it contains a user message.
+- **Conversation history:** Stored per chatflow in browser `localStorage` under `<chatflowid>_EXTERNAL_THREADS_V1`. The selected thread ID is stored separately under `<chatflowid>_EXTERNAL_ACTIVE_THREAD`. Each mounted Bot receives its own history and session ID directly, rather than duplicating the active history into the shared legacy slot.
+- **Migration:** Existing single-session history is imported on first use if it contains a user message. Its legacy copy is removed only after the same content is safely archived; differing copies are retained.
 - **Deletion:** Each conversation can be deleted after confirmation.
 - **No login or backend database required.** The current Markdown, image, file upload and voice components remain the original ones.
 
@@ -20,7 +20,9 @@ This fork extends the existing Flowise embed rather than replacing the Predictio
 
 ## Storage and compatibility
 
-The Flowise `Bot` component assumes one active session. The workspace mounts a fresh `Bot` when selecting a thread and restores that thread into the existing session storage format. All Flowise requests still pass the selected `chatId`. Message rendering is unchanged.
+The workspace mounts a fresh `Bot` when selecting a thread and supplies its immutable session snapshot. Only real message changes are persisted, never a chat being opened. All Flowise requests pass the selected `chatId`; obsolete prediction streams are cancelled and their callbacks ignored. Writes merge with the latest saved archive and reject detected changes to the same thread from another tab. The legacy slot is retained for migration and lead capture.
+
+If saving fails, the previous archive is left intact, the unsaved conversation remains open, and a visible warning offers a retry. Switching, creating and deleting chats are blocked until the pending write succeeds. Browser storage remains finite; this change does not recover already overwritten conversations or provide a server backup.
 
 ## Manual acceptance tests
 
@@ -32,5 +34,12 @@ The Flowise `Bot` component assumes one active session. The workspace mounts a f
 6. Verify Markdown links, Markdown images, voice recording and attachments still work.
 7. Delete a chat and verify the other conversations remain.
 8. Test migration with an existing `<chatflowid>_EXTERNAL` saved conversation.
+9. Create three test conversations after a long main chat; rapidly switch between all four and check content and IDs before and after reload.
+10. Simulate `QuotaExceededError` on archive writes: verify the warning, blocked switch, unchanged saved content and successful retry.
 
-The implementation has not yet been validated against a live Flowise instance. Before merging, run `npm install` followed by `npm run build` and complete the acceptance tests.
+Automated regression tests (Node.js 22.6+): `node --experimental-strip-types --test tests/chat-history.test.mjs`.
+
+Optional browser regression test after building (Node.js 22+ and a Chromium executable):
+`CHROMIUM_BIN=/path/to/chromium node tests/chat-history-browser.mjs`. It uses a local mock Flowise API, tests migration, repeated switching, simulated quota failure, retry and reload. Set `FLOWISE_TEST_STREAMING=false` to test the non-streaming API as well.
+
+Validate against a live Flowise instance before deploying. Run `npm ci --legacy-peer-deps` followed by `npm run build` to rebuild the browser bundles.

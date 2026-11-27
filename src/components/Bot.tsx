@@ -188,6 +188,13 @@ export type BotProps = {
   closeBot?: () => void;
   hasCustomHeader?: boolean;
   dialogContainer?: HTMLElement;
+  // Internal multi-chat contract: the mounted Bot receives its own snapshot.
+  workspaceSession?: {
+    chatId: string;
+    messages: MessageType[];
+    save: (chatId: string, messages: MessageType[]) => void;
+    clear: () => void;
+  };
 };
 
 export type LeadsConfig = {
@@ -471,6 +478,13 @@ const FormInputView = (props: {
 export const Bot = (botProps: BotProps & { class?: string }) => {
   // set a default value for showTitle if not set and merge with other props
   const props = mergeProps({ showTitle: true }, botProps);
+  const workspaceSession = botProps.workspaceSession;
+  let disposed = false;
+  let predictionController: AbortController | undefined;
+  onCleanup(() => {
+    disposed = true;
+    predictionController?.abort();
+  });
   let chatContainer: HTMLDivElement | undefined;
   let bottomSpacer: HTMLDivElement | undefined;
   let botContainer: HTMLDivElement | undefined;
@@ -555,6 +569,10 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
   let ttsTimeoutRef: ReturnType<typeof setTimeout> | null = null;
 
   createMemo(() => {
+    if (workspaceSession) {
+      setChatId(workspaceSession.chatId);
+      return;
+    }
     const customerId = (props.chatflowConfig?.vars as any)?.customerId;
     setChatId(customerId ? `${customerId.toString()}+${uuidv4()}` : uuidv4());
   });
@@ -600,7 +618,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
         if (!hostEl || hostEl.id !== targetId) return;
       }
       if (loading()) await handleAbort();
-      clearChat();
+      if (!disposed) clearChat();
     };
     document.addEventListener('flowise-clear-chat', handleExternalClearChat);
     onCleanup(() => document.removeEventListener('flowise-clear-chat', handleExternalClearChat));
@@ -654,6 +672,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
    * Add each chat message into localStorage
    */
   const addChatMessage = (allMessage: MessageType[]) => {
+    if (disposed) return;
     const messages = allMessage.map((item) => {
       if (item.fileUploads) {
         const fileUploads = item?.fileUploads.map((file) => ({
@@ -665,7 +684,8 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
       }
       return item;
     });
-    setLocalStorageChatflow(props.chatflowid, chatId(), { chatHistory: messages });
+    if (workspaceSession) workspaceSession.save(chatId(), messages);
+    else setLocalStorageChatflow(props.chatflowid, chatId(), { chatHistory: messages });
   };
 
   // Define the audioRef
@@ -943,7 +963,13 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
   };
 
   const fetchResponseFromEventStream = async (chatflowid: string, params: any) => {
-    const chatId = params.chatId;
+    if (disposed) return;
+    predictionController?.abort();
+    const controller = new AbortController();
+    predictionController = controller;
+    const isCurrent = () => !disposed && predictionController === controller && !controller.signal.aborted;
+    let responseEnded = false;
+    const requestedChatId = params.chatId;
     const input = params.question;
     params.streaming = true;
 
@@ -979,6 +1005,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
 
     fetchEventSource(`${props.apiHost}/api/v1/prediction/${chatflowid}`, {
       openWhenHidden: true,
+      signal: controller.signal,
       method: 'POST',
       body: JSON.stringify(params),
       headers: {
@@ -986,18 +1013,22 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
       },
       fetch: customFetch,
       async onopen(response) {
+        if (!isCurrent()) return;
         if (response.ok && response.headers.get('content-type')?.startsWith(EventStreamContentType)) {
           return; // everything's good
         } else if (response.status === 429) {
           const errMessage = (await response.text()) ?? 'Too many requests. Please try again later.';
+          if (!isCurrent()) return;
           handleError(errMessage, true);
           throw new Error(errMessage);
         } else if (response.status === 403) {
           const errMessage = (await response.text()) ?? 'Unauthorized';
+          if (!isCurrent()) return;
           handleError(errMessage);
           throw new Error(errMessage);
         } else if (response.status === 401) {
           const errMessage = (await response.text()) ?? 'Unauthenticated';
+          if (!isCurrent()) return;
           handleError(errMessage);
           throw new Error(errMessage);
         } else {
@@ -1005,12 +1036,14 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
         }
       },
       async onmessage(ev) {
+        if (!isCurrent()) return;
         let payload: any;
         try {
           payload = JSON.parse(ev.data);
         } catch {
           return;
         }
+        if (responseEnded && !String(payload.event).startsWith('tts_')) return;
         switch (payload.event) {
           case 'start':
             isStreaming = true;
@@ -1050,23 +1083,27 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
             updateMetadata(payload.data, input);
             break;
           case 'error':
+            responseEnded = true;
             isStreaming = false;
             updateErrorMessage(payload.data);
             closeResponse();
             break;
           case 'abort':
+            responseEnded = true;
             isStreaming = false;
             abortMessage();
+            if (workspaceSession) addChatMessage(messages());
             closeResponse();
             break;
           case 'end':
+            responseEnded = true;
             isStreaming = false;
             finalizeThinking();
             setMessages((prev) => {
               addChatMessage(prev);
               return prev;
             });
-            setLocalStorageChatflow(chatflowid, chatId);
+            if (!workspaceSession) setLocalStorageChatflow(chatflowid, requestedChatId);
             closeResponse();
             break;
           case 'tts_start':
@@ -1084,6 +1121,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
         }
       },
       async onclose() {
+        if (!isCurrent() || responseEnded) return;
         isStreaming = false;
         setMessages((prev) => {
           const last = prev[prev.length - 1];
@@ -1094,9 +1132,11 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
           }
           return prev;
         });
+        if (workspaceSession) addChatMessage(messages());
         closeResponse();
       },
       onerror(err) {
+        if (!isCurrent() || responseEnded) throw err;
         console.error('EventSource Error: ', err);
         isStreaming = false;
         setMessages((prev) => {
@@ -1108,9 +1148,12 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
           }
           return prev;
         });
+        if (workspaceSession) addChatMessage(messages());
         closeResponse();
         throw err;
       },
+    }).catch((error) => {
+      if (isCurrent()) console.error('Prediction stream failed:', error);
     });
   };
 
@@ -1249,6 +1292,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
     humanInput?: any,
     options?: { skipAddUserMessage?: boolean },
   ) => {
+    if (disposed || loading()) return;
     if (typeof value === 'string' && value.trim() === '') {
       const containsFile = previews().filter((item) => !item.mime.startsWith('image') && item.type !== 'audio').length > 0;
       if (!previews().length || (previews().length && containsFile)) {
@@ -1263,6 +1307,8 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
         .map(([key, value]) => `${key}: ${value}`)
         .join('\n');
     }
+    predictionController?.abort();
+    predictionController = undefined;
     setLoading(true);
     stickyToBottom = true;
     setShowScrollButton(false);
@@ -1279,7 +1325,9 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
 
     try {
       uploads = await handleFileUploads(uploads);
+      if (disposed) return;
     } catch (error) {
+      if (disposed) return;
       handleError('Unable to upload documents', true);
       return;
     }
@@ -1324,6 +1372,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
         onRequest: props.onRequest,
       });
 
+      if (disposed) return;
       if (result.data) {
         const data = result.data;
 
@@ -1454,6 +1503,11 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
   };
 
   const clearChat = () => {
+    if (disposed) return;
+    if (workspaceSession) {
+      workspaceSession.clear();
+      return;
+    }
     try {
       removeLocalStorageChatHistory(props.chatflowid);
       setChatId(
@@ -1505,6 +1559,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
     if (props.fontSize && botContainer) botContainer.style.fontSize = `${props.fontSize}px`;
   });
 
+  let workspaceHydrated = false;
   // eslint-disable-next-line solid/reactivity
   createEffect(async () => {
     if (props.disclaimer) {
@@ -1517,7 +1572,12 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
       setDisclaimerPopupOpen(false);
     }
 
-    const chatMessage = getLocalStorageChatflow(props.chatflowid);
+    if (workspaceSession && workspaceHydrated) return;
+    workspaceHydrated = true;
+    const legacy = getLocalStorageChatflow(props.chatflowid);
+    const chatMessage = workspaceSession
+      ? { chatId: workspaceSession.chatId, chatHistory: workspaceSession.messages, lead: legacy?.lead }
+      : legacy;
     if (chatMessage && Object.keys(chatMessage).length) {
       if (chatMessage.chatId) setChatId(chatMessage.chatId);
       const savedLead = chatMessage.lead;
@@ -1529,6 +1589,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
         chatMessage?.chatHistory?.length > 0
           ? chatMessage.chatHistory?.map((message: MessageType) => {
               const chatHistory: MessageType = {
+                ...message,
                 messageId: message?.messageId,
                 message: message.message,
                 type: message.type,
@@ -1569,6 +1630,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
       onRequest: props.onRequest,
     });
 
+    if (disposed) return;
     if (data) {
       setIsChatFlowAvailableToStream(data?.isStreaming ?? false);
     }
@@ -1580,6 +1642,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
       onRequest: props.onRequest,
     });
 
+    if (disposed) return;
     if (result.data) {
       const chatbotConfig = result.data;
 
@@ -2700,6 +2763,7 @@ export const Bot = (botProps: BotProps & { class?: string }) => {
                       )}
                       {message.type === 'leadCaptureMessage' && leadsConfig()?.status && !getLocalStorageChatflow(props.chatflowid)?.lead && (
                         <LeadCaptureBubble
+                          preserveLegacyChatId={!!workspaceSession}
                           message={message}
                           chatflowid={props.chatflowid}
                           chatId={chatId()}

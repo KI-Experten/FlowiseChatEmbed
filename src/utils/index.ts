@@ -94,9 +94,9 @@ export const setLocalStorageChatflow = (chatflowid: string, chatId: string, save
 };
 
 export const getLocalStorageChatflow = (chatflowid: string) => {
-  const chatDetails = localStorage.getItem(`${chatflowid}_EXTERNAL`);
-  if (!chatDetails) return {};
   try {
+    const chatDetails = localStorage.getItem(`${chatflowid}_EXTERNAL`);
+    if (!chatDetails) return {};
     return JSON.parse(chatDetails);
   } catch (e) {
     return {};

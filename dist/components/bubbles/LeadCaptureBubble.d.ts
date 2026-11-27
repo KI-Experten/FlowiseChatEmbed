@@ -3,6 +3,7 @@ type Props = {
     message: MessageType;
     chatflowid: string;
     chatId: string;
+    preserveLegacyChatId?: boolean;
     leadsConfig?: LeadsConfig;
     apiHost?: string;
     showAvatar?: boolean;

@@ -1,130 +1,13 @@
 import { createSignal, For, Show, onCleanup } from 'solid-js';
 import { v4 as uuidv4 } from 'uuid';
 import { Bot, BotProps, MessageType, observersConfigType } from '@/components/Bot';
-import { getLocalStorageChatflow } from '@/utils';
+import { ChatThread, changeThread, containsUserMessage, getThreadTitle, initializeHistory, readThreads, safeMessages, selectionKey } from '@/utils/chatHistory';
 
-type ChatThread = {
-  id: string;
-  chatId: string;
-  title: string;
-  messages: MessageType[];
-  updatedAt: number;
-};
-
-type InitialWorkspace = {
-  activeId: string;
-  threads: ChatThread[];
-};
-
-export type ChatWorkspaceProps = BotProps & {
-  historyEnabled?: boolean;
-};
-
-const historyKey = (flowId: string) => flowId + '_EXTERNAL_THREADS_V1';
-const activeChatKey = (flowId: string) => flowId + '_EXTERNAL';
-const containsUserMessage = (messages: MessageType[]) => messages.some((item) => item.type === 'userMessage');
-
-const getThreadTitle = (messages: MessageType[]) => {
-  const firstQuestion = messages.find((item) => item.type === 'userMessage')?.message?.trim();
-  return firstQuestion ? firstQuestion.slice(0, 64) : 'Neuer Chat';
-};
-
-const safeMessages = (messages: MessageType[]): MessageType[] =>
-  messages.map((message) => ({
-    ...message,
-    fileUploads: message.fileUploads?.map((file) => ({
-      type: file.type,
-      name: file.name,
-      mime: file.mime,
-    })),
-  }));
-
-const readThreads = (flowId: string): ChatThread[] => {
-  try {
-    const value = localStorage.getItem(historyKey(flowId));
-    if (!value) return [];
-    const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is ChatThread =>
-        !!item &&
-        typeof item.id === 'string' &&
-        typeof item.chatId === 'string' &&
-        typeof item.title === 'string' &&
-        Array.isArray(item.messages) &&
-        typeof item.updatedAt === 'number',
-      )
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-  } catch (error) {
-    console.warn('[Flowise] Chat history could not be read from this browser.', error);
-    return [];
-  }
-};
-
-const writeThreads = (flowId: string, threads: ChatThread[]) => {
-  try {
-    localStorage.setItem(historyKey(flowId), JSON.stringify(threads));
-  } catch (error) {
-    console.warn('[Flowise] Chat history could not be saved. Browser storage may be full or disabled.', error);
-  }
-};
-
-const setLegacySession = (flowId: string, chatId: string, messages: MessageType[]) => {
-  try {
-    // Flowise's existing Bot only reads one session. Keep that API contract
-    // and preserve lead-capture data while changing the selected conversation.
-    const previous = getLocalStorageChatflow(flowId);
-    const lead = previous?.lead;
-    localStorage.setItem(
-      activeChatKey(flowId),
-      JSON.stringify({
-        chatId,
-        chatHistory: safeMessages(messages),
-        ...(lead ? { lead } : {}),
-      }),
-    );
-  } catch (error) {
-    console.warn('[Flowise] Unable to activate the selected chat session.', error);
-  }
-};
+export type ChatWorkspaceProps = BotProps & { historyEnabled?: boolean };
 
 const createSessionId = (props: ChatWorkspaceProps) => {
   const customerId = (props.chatflowConfig?.vars as { customerId?: string | number } | undefined)?.customerId;
   return customerId ? String(customerId) + '+' + uuidv4() : uuidv4();
-};
-
-const initializeWorkspace = (props: ChatWorkspaceProps): InitialWorkspace => {
-  const existing = getLocalStorageChatflow(props.chatflowid);
-  let threads = readThreads(props.chatflowid);
-  const existingMessages = Array.isArray(existing?.chatHistory) ? (existing.chatHistory as MessageType[]) : [];
-  const existingId = typeof existing?.chatId === 'string' ? existing.chatId : '';
-
-  // Migrate the old single-chat browser history without deleting it.
-  if (existingId && containsUserMessage(existingMessages)) {
-    const alreadySaved = threads.find((thread) => thread.chatId === existingId);
-    if (!alreadySaved) {
-      threads = [
-        {
-          id: existingId,
-          chatId: existingId,
-          title: getThreadTitle(existingMessages),
-          messages: safeMessages(existingMessages),
-          updatedAt: Date.now(),
-        },
-        ...threads,
-      ];
-      writeThreads(props.chatflowid, threads);
-    }
-  }
-
-  const selected = threads.find((thread) => thread.chatId === existingId) || (!existingId ? threads[0] : undefined);
-  const activeId = selected?.id || existingId || createSessionId(props);
-  if (selected) {
-    setLegacySession(props.chatflowid, selected.chatId, selected.messages);
-  } else if (!existingId) {
-    setLegacySession(props.chatflowid, activeId, []);
-  }
-  return { activeId, threads };
 };
 
 const HistoryIcon = () => (
@@ -167,82 +50,120 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
   // Disabling history keeps the original embedding behaviour.
   if (props.historyEnabled === false) return <Bot {...props} />;
 
-  const initial = initializeWorkspace(props);
-  const [activeId, setActiveId] = createSignal(initial.activeId);
+  const flowId = props.chatflowid;
+  const initial = (() => {
+    try {
+      return initializeHistory(localStorage, flowId, () => createSessionId(props));
+    } catch (error) {
+      console.warn('[Flowise] Chat history unavailable.', error);
+      const id = createSessionId(props);
+      return { threads: [] as ChatThread[], selected: { id, chatId: id, messages: [] as MessageType[] }, unsaved: undefined, error };
+    }
+  })();
+  const [active, setActive] = createSignal(initial.selected);
+  const activeId = () => active().id;
   const [threads, setThreads] = createSignal<ChatThread[]>(initial.threads);
   const [historyOpen, setHistoryOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [editingId, setEditingId] = createSignal<string | null>(null);
   const [editedTitle, setEditedTitle] = createSignal('');
+  const [storageError, setStorageError] = createSignal(!!initial.error);
 
-  let saveTimer: ReturnType<typeof setTimeout> | undefined;
-  let pendingMessages: MessageType[] | undefined;
-  let changingThread = false;
+  // Each mounted Bot owns one immutable workspace session. No read or write of
+  // the old shared active-chat slot is needed to switch conversations.
+  let pending = initial.unsaved;
+  let expected = initial.threads.find((thread) => thread.id === activeId());
+  let closed = false;
 
-  const savePendingMessages = () => {
-    if (!pendingMessages || changingThread) return;
-    const nextMessages = pendingMessages;
-    pendingMessages = undefined;
-    if (!containsUserMessage(nextMessages)) return;
+  const reportStorageError = (error: unknown) => {
+    console.warn('[Flowise] Chat history could not be saved.', error);
+    setStorageError(true);
+  };
 
-    const current = threads();
-    const previous = current.find((thread) => thread.id === activeId());
-    const legacy = getLocalStorageChatflow(props.chatflowid);
-    const currentChatId = typeof legacy?.chatId === 'string' ? legacy.chatId : previous?.chatId || activeId();
-    const nextThread: ChatThread = {
-      id: activeId(),
-      chatId: currentChatId,
-      title: previous?.title || getThreadTitle(nextMessages),
-      messages: safeMessages(nextMessages),
+  const flushMessages = (): boolean => {
+    if (!pending) return true;
+    try {
+      const next = changeThread(localStorage, flowId, pending.id, expected, pending);
+      expected = pending;
+      pending = undefined;
+      setThreads(next);
+      setStorageError(false);
+      return true;
+    } catch (error) {
+      reportStorageError(error);
+      return false;
+    }
+  };
+
+  const rememberSelection = (id: string) => {
+    try {
+      localStorage.setItem(selectionKey(flowId), id);
+    } catch (error) {
+      reportStorageError(error);
+    }
+  };
+
+  const warnUnsaved = (event: BeforeUnloadEvent) => {
+    if (!flushMessages()) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  };
+  window.addEventListener('beforeunload', warnUnsaved);
+  onCleanup(() => {
+    window.removeEventListener('beforeunload', warnUnsaved);
+    flushMessages();
+    closed = true;
+  });
+
+  const retryStorage = () => {
+    if (!flushMessages()) return;
+    try {
+      const latest = readThreads(localStorage, flowId);
+      localStorage.setItem(selectionKey(flowId), activeId());
+      setThreads(latest);
+      setStorageError(false);
+    } catch (error) {
+      reportStorageError(error);
+    }
+  };
+
+  const saveMessages = (session: typeof initial.selected, chatId: string, messages: MessageType[]) => {
+    if (closed || active() !== session || !containsUserMessage(messages)) return;
+    pending = {
+      id: session.id,
+      chatId,
+      title: pending?.title || expected?.title || getThreadTitle(messages),
+      messages: safeMessages(messages),
       updatedAt: Date.now(),
     };
-    const next = [nextThread, ...current.filter((thread) => thread.id !== nextThread.id)].sort((a, b) => b.updatedAt - a.updatedAt);
-    setThreads(next);
-    writeThreads(props.chatflowid, next);
+    flushMessages();
   };
 
-  const flushMessages = () => {
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = undefined;
-    savePendingMessages();
-  };
-
-  onCleanup(flushMessages);
-
-  const observeMessages = (value: string | boolean | object | MessageType[]) => {
-    props.observersConfig?.observeMessages?.(value);
-    if (changingThread || !Array.isArray(value)) return;
-    // Avoid rewriting a previously saved conversation with the Bot's temporary
-    // welcome-only state before its on-mount history restoration completes.
-    if (!containsUserMessage(value as MessageType[])) return;
-    pendingMessages = value as MessageType[];
-    if (!saveTimer) saveTimer = setTimeout(flushMessages, 400);
-  };
-
-  const observers: observersConfigType = {
-    observeMessages,
+  const observersFor = (session: typeof initial.selected): observersConfigType => ({
+    observeMessages: (value) => {
+      if (!closed && active() === session) props.observersConfig?.observeMessages?.(value);
+    },
     observeLoading: (value) => {
+      if (closed || active() !== session) return;
       setBusy(Boolean(value));
       props.observersConfig?.observeLoading?.(value);
     },
-    observeUserInput: (value) => props.observersConfig?.observeUserInput?.(value),
-  };
+    observeUserInput: (value) => {
+      if (!closed && active() === session) props.observersConfig?.observeUserInput?.(value);
+    },
+  });
 
   const activateSession = (id: string, chatId: string, messages: MessageType[]) => {
-    if (busy()) return;
-    flushMessages();
-    changingThread = true;
-    setLegacySession(props.chatflowid, chatId, messages);
-    setActiveId(id);
+    expected = threads().find((thread) => thread.id === id);
+    setBusy(false);
+    setActive({ id, chatId, messages });
+    rememberSelection(id);
     setHistoryOpen(false);
-    // The old Bot is removed synchronously by Solid's keyed Show.
-    Promise.resolve().then(() => {
-      changingThread = false;
-    });
   };
 
   const newChat = () => {
-    if (busy()) return;
+    if (busy() || !flushMessages()) return;
     const id = createSessionId(props);
     activateSession(id, id, []);
   };
@@ -252,11 +173,19 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
       setHistoryOpen(false);
       return;
     }
-    activateSession(thread.id, thread.chatId, thread.messages);
+    if (busy() || !flushMessages()) return;
+    try {
+      const latest = readThreads(localStorage, flowId);
+      const target = latest.find((item) => item.id === thread.id);
+      setThreads(latest);
+      if (target) activateSession(target.id, target.chatId, target.messages);
+    } catch (error) {
+      reportStorageError(error);
+    }
   };
 
   const startRenaming = (thread: ChatThread) => {
-    flushMessages();
+    if (!flushMessages()) return;
     setEditingId(thread.id);
     setEditedTitle(thread.title);
   };
@@ -269,24 +198,37 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
   const saveRenaming = (id: string) => {
     const title = editedTitle().trim().slice(0, 100);
     if (!title) return;
-    flushMessages();
-    const updated = threads().map((thread) => (thread.id === id ? { ...thread, title } : thread));
-    setThreads(updated);
-    writeThreads(props.chatflowid, updated);
-    cancelRenaming();
+    if (!flushMessages()) return;
+    const previous = threads().find((thread) => thread.id === id);
+    if (!previous) return;
+    try {
+      const updated = { ...previous, title };
+      setThreads(changeThread(localStorage, flowId, id, previous, updated));
+      if (id === activeId()) expected = updated;
+      cancelRenaming();
+    } catch (error) {
+      reportStorageError(error);
+    }
   };
 
   const deleteThread = (thread: ChatThread) => {
-    if (busy() || !window.confirm('Diesen Chat wirklich löschen?')) return;
-    if (editingId() === thread.id) cancelRenaming();
-    flushMessages();
-    const next = threads().filter((item) => item.id !== thread.id);
-    setThreads(next);
-    writeThreads(props.chatflowid, next);
-    if (thread.id === activeId()) {
-      const target = next[0];
-      if (target) activateSession(target.id, target.chatId, target.messages);
-      else newChat();
+    if (busy() || !window.confirm('Diesen Chat wirklich löschen?') || !flushMessages()) return;
+    const previous = threads().find((item) => item.id === thread.id);
+    if (!previous) return;
+    try {
+      const next = changeThread(localStorage, flowId, thread.id, previous, undefined);
+      if (editingId() === thread.id) cancelRenaming();
+      setThreads(next);
+      if (thread.id === activeId()) {
+        const target = next[0];
+        if (target) activateSession(target.id, target.chatId, target.messages);
+        else {
+          const id = createSessionId(props);
+          activateSession(id, id, []);
+        }
+      }
+    } catch (error) {
+      reportStorageError(error);
     }
   };
 
@@ -428,9 +370,17 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
             </button>
           </Show>
         </header>
+        <Show when={storageError()}>
+          <div role="alert" class="flowise-history-storage-warning">
+            Chatverlauf konnte nicht sicher gespeichert werden. Bitte kopieren Sie wichtige Nachrichten und lassen Sie diese Seite geöffnet.
+            <button type="button" onClick={retryStorage}>Erneut versuchen</button>
+          </div>
+        </Show>
         <div class="flowise-history-bot">
-          <For each={[activeId()]}>
-            {() => <Bot {...props} showTitle={false} clearChatOnReload={false} observersConfig={observers} />}
+          <For each={[active()]}>
+            {(session) => <Bot {...props} showTitle={false} clearChatOnReload={false} observersConfig={observersFor(session)}
+              workspaceSession={{ chatId: session.chatId, messages: session.messages, save: (chatId, messages) => saveMessages(session, chatId, messages), clear: newChat }}
+            />}
           </For>
         </div>
       </section>

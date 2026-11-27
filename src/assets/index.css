@@ -884,3 +884,16 @@ button {
 @media (max-width: 640px) {
   .flowise-history-rename-input { font-size: 16px; }
 }
+
+.flowise-history-storage-warning {
+  padding: 0.65rem 0.85rem;
+  background: #fff4db;
+  color: #783c00;
+  font-size: 0.875rem;
+  flex-shrink: 0;
+}
+.flowise-history-storage-warning button {
+  margin-left: 0.5rem;
+  text-decoration: underline;
+  cursor: pointer;
+}

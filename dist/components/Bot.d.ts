@@ -124,6 +124,12 @@ export type BotProps = {
     closeBot?: () => void;
     hasCustomHeader?: boolean;
     dialogContainer?: HTMLElement;
+    workspaceSession?: {
+        chatId: string;
+        messages: MessageType[];
+        save: (chatId: string, messages: MessageType[]) => void;
+        clear: () => void;
+    };
 };
 export type LeadsConfig = {
     status: boolean;
