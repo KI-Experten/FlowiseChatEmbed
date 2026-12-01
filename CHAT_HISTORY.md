@@ -20,7 +20,7 @@ This fork extends the existing Flowise embed rather than replacing the Predictio
 
 ## Storage and compatibility
 
-The workspace mounts a fresh `Bot` when selecting a thread and supplies its immutable session snapshot. Only real message changes are persisted, never a chat being opened. All Flowise requests pass the selected `chatId`; obsolete prediction streams are cancelled and their callbacks ignored. Writes merge with the latest saved archive and reject detected changes to the same thread from another tab. The legacy slot is retained for migration and lead capture.
+The workspace mounts a fresh `Bot` when selecting a thread and supplies its immutable session snapshot. Only real message changes are persisted, never a chat being opened. All Flowise requests pass the selected `chatId`; obsolete prediction streams are cancelled and their callbacks ignored. Writes merge with the latest saved archive and reject detected changes to the same thread from another tab. The expected revision is a serialized snapshot of the last persisted record; the live message objects and the archived records are detached so nested streaming metadata cannot turn a same-tab save into a false conflict. The legacy slot is retained for migration and lead capture.
 
 If saving fails, the previous archive is left intact, the unsaved conversation remains open, and a visible warning offers a retry. Switching, creating and deleting chats are blocked until the pending write succeeds. Browser storage remains finite; this change does not recover already overwritten conversations or provide a server backup.
 
@@ -40,6 +40,6 @@ If saving fails, the previous archive is left intact, the unsaved conversation r
 Automated regression tests (Node.js 22.6+): `node --experimental-strip-types --test tests/chat-history.test.mjs`.
 
 Optional browser regression test after building (Node.js 22+ and a Chromium executable):
-`CHROMIUM_BIN=/path/to/chromium node tests/chat-history-browser.mjs`. It uses a local mock Flowise API, tests migration, repeated switching, simulated quota failure, retry and reload. Set `FLOWISE_TEST_STREAMING=false` to test the non-streaming API as well.
+`CHROMIUM_BIN=/path/to/chromium node tests/chat-history-browser.mjs`. It uses a local mock Flowise API, tests migration, repeated switching, simulated quota failure, retry and reload. Set `FLOWISE_TEST_STREAMING=false` to test the non-streaming API or `FLOWISE_TEST_AGENTFLOW=true` to exercise Agentflow streaming events and execution metadata.
 
 Validate against a live Flowise instance before deploying. Run `npm ci --legacy-peer-deps` followed by `npm run build` to rebuild the browser bundles.

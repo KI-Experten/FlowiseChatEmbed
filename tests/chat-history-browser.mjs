@@ -8,6 +8,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const bundle = readFileSync('dist/web.js');
 const requests = [];
 const streaming = process.env.FLOWISE_TEST_STREAMING !== 'false';
+const agentflow = process.env.FLOWISE_TEST_AGENTFLOW === 'true';
 const server = createServer(async (req, res) => {
   if (req.url === '/web.js') {
     res.writeHead(200, { 'Content-Type': 'text/javascript' });
@@ -22,8 +23,18 @@ const server = createServer(async (req, res) => {
       if (data.streaming) {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
         const event = (event, data) => res.write('data: ' + JSON.stringify({ event, data }) + '\n\n');
-        event('start', '');
-        event('token', 'ANSWER ' + data.question);
+        if (agentflow) {
+          event('agentFlowEvent', 'INPROGRESS');
+          event('agentFlowExecutedData', [{ nodeId: 'llm', nodeLabel: 'LLM', previousNodeIds: [], status: 'INPROGRESS', data: { input: data.question } }]);
+          event('thinking', 'Interpreting the question');
+          event('token', 'ANSWER ');
+          event('token', data.question);
+          event('agentFlowExecutedData', [{ nodeId: 'llm', nodeLabel: 'LLM', previousNodeIds: [], status: 'FINISHED', data: { output: 'ANSWER ' + data.question } }]);
+          event('agentFlowEvent', 'FINISHED');
+        } else {
+          event('start', '');
+          event('token', 'ANSWER ' + data.question);
+        }
         event('metadata', { chatId: data.chatId, chatMessageId: 'id-' + requests.length });
         event('end', '');
         // Leave the stream open briefly and send a late message after navigation is enabled.
@@ -145,6 +156,7 @@ try {
   for (let i = 1; i <= 3; i++) {
     await click('[aria-label="Neuen Chat starten"]');
     await send('Test ' + i);
+    assert.equal(await evaluate(`${q}.querySelector('.flowise-history-storage-warning')===null`), true, 'unexpected storage conflict');
   }
   const before = await evaluate(`JSON.parse(localStorage.getItem('${key}'))`);
   assert.equal(before.length, 4);

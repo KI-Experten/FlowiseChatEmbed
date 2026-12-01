@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { changeThread, historyKey, initializeHistory, legacyKey, readThreads, selectionKey } from '../src/utils/chatHistory.ts';
+import { changeThread, historyKey, initializeHistory, legacyKey, readThreads, selectionKey, threadRevision, copyMessages } from '../src/utils/chatHistory.ts';
 
 class MemoryStorage {
   data = new Map();
@@ -45,10 +45,10 @@ test('quota error preserves old archive, retried write succeeds', () => {
   const original = storage.getItem(historyKey(flow));
   storage.limit = original.length + historyKey(flow).length;
   const next = { ...main, messages: [...main.messages, { type: 'apiMessage', message: 'more'.repeat(100) }], updatedAt: 2 };
-  assert.throws(() => changeThread(storage, flow, main.id, main, next), /QuotaExceededError/);
+  assert.throws(() => changeThread(storage, flow, main.id, threadRevision(main), next), /QuotaExceededError/);
   assert.equal(storage.getItem(historyKey(flow)), original);
   storage.limit = Infinity;
-  changeThread(storage, flow, main.id, main, next);
+  changeThread(storage, flow, main.id, threadRevision(main), next);
   assert.deepEqual(readThreads(storage, flow), [next]);
 });
 
@@ -83,12 +83,12 @@ test('merges different-tab changes and rejects stale, deleted and misassigned se
   const other = makeThread('test', 'test');
   changeThread(storage, flow, main.id, undefined, main);
   changeThread(storage, flow, other.id, undefined, other);
-  assert.throws(() => changeThread(storage, flow, main.id, main, { ...main, chatId: other.chatId }), /belongs to another/);
+  assert.throws(() => changeThread(storage, flow, main.id, threadRevision(main), { ...main, chatId: other.chatId }), /belongs to another/);
   const updated = { ...main, title: 'renamed', updatedAt: 2 };
-  changeThread(storage, flow, main.id, main, updated);
-  assert.throws(() => changeThread(storage, flow, main.id, main, { ...main, title: 'stale' }), /another tab/);
-  changeThread(storage, flow, other.id, other, undefined);
-  assert.throws(() => changeThread(storage, flow, other.id, other, other), /another tab/);
+  changeThread(storage, flow, main.id, threadRevision(main), updated);
+  assert.throws(() => changeThread(storage, flow, main.id, threadRevision(main), { ...main, title: 'stale' }), /another tab/);
+  changeThread(storage, flow, other.id, threadRevision(other), undefined);
+  assert.throws(() => changeThread(storage, flow, other.id, threadRevision(other), other), /another tab/);
   assert.deepEqual(readThreads(storage, flow), [updated]);
 });
 
@@ -97,4 +97,34 @@ test('malformed archive is never treated as empty', () => {
   storage.setItem(historyKey(flow), '{broken');
   assert.throws(() => changeThread(storage, flow, 'main', undefined, makeThread('main', 'test')));
   assert.equal(storage.getItem(historyKey(flow)), '{broken');
+});
+
+test('streaming metadata changes in the live object do not invalidate the persisted revision', () => {
+  const storage = new MemoryStorage();
+  const live = {
+    ...makeThread('main', 'first'),
+    messages: [
+      { type: 'userMessage', message: 'first' },
+      { type: 'apiMessage', message: 'answer', agentFlowExecutedData: [{ nodeId: 'llm', data: { status: 'INPROGRESS' } }] },
+    ],
+  };
+  const saved = changeThread(storage, flow, live.id, undefined, live);
+  const revision = threadRevision(saved[0]);
+  // Stream/renderer mutates nested metadata after localStorage has serialized it.
+  live.messages[1].agentFlowExecutedData[0].data.status = 'FINISHED';
+  assert.equal(saved[0].messages[1].agentFlowExecutedData[0].data.status, 'INPROGRESS');
+  assert.equal(readThreads(storage, flow)[0].messages[1].agentFlowExecutedData[0].data.status, 'INPROGRESS');
+  const next = { ...live, updatedAt: 2 };
+  changeThread(storage, flow, live.id, revision, next);
+  assert.equal(readThreads(storage, flow)[0].messages[1].agentFlowExecutedData[0].data.status, 'FINISHED');
+  // A genuinely stale revision must still fail; no old conversation is replaced.
+  assert.throws(() => changeThread(storage, flow, live.id, revision, { ...next, title: 'stale' }), /another tab/);
+  assert.equal(readThreads(storage, flow)[0].title, 'main');
+});
+
+test('hydrated session messages are independent of the saved archive', () => {
+  const thread = { ...makeThread('main', 'original'), messages: [{ type: 'userMessage', message: 'original', metadata: { tags: ['old'] } }] };
+  const session = copyMessages(thread.messages);
+  session[0].metadata.tags.push('new');
+  assert.deepEqual(thread.messages[0].metadata.tags, ['old']);
 });

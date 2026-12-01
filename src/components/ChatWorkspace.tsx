@@ -1,7 +1,7 @@
 import { createSignal, For, Show, onCleanup } from 'solid-js';
 import { v4 as uuidv4 } from 'uuid';
 import { Bot, BotProps, MessageType, observersConfigType } from '@/components/Bot';
-import { ChatThread, changeThread, containsUserMessage, getThreadTitle, initializeHistory, readThreads, safeMessages, selectionKey } from '@/utils/chatHistory';
+import { ChatThread, changeThread, containsUserMessage, copyMessages, getThreadTitle, initializeHistory, readThreads, safeMessages, selectionKey, threadRevision } from '@/utils/chatHistory';
 
 export type ChatWorkspaceProps = BotProps & { historyEnabled?: boolean };
 
@@ -60,7 +60,7 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
       return { threads: [] as ChatThread[], selected: { id, chatId: id, messages: [] as MessageType[] }, unsaved: undefined, error };
     }
   })();
-  const [active, setActive] = createSignal(initial.selected);
+  const [active, setActive] = createSignal({ ...initial.selected, messages: copyMessages(initial.selected.messages) });
   const activeId = () => active().id;
   const [threads, setThreads] = createSignal<ChatThread[]>(initial.threads);
   const [historyOpen, setHistoryOpen] = createSignal(false);
@@ -72,7 +72,8 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
   // Each mounted Bot owns one immutable workspace session. No read or write of
   // the old shared active-chat slot is needed to switch conversations.
   let pending = initial.unsaved;
-  let expected = initial.threads.find((thread) => thread.id === activeId());
+  let expected = threadRevision(initial.threads.find((thread) => thread.id === activeId()));
+  let savedTitle = initial.threads.find((thread) => thread.id === activeId())?.title;
   let closed = false;
 
   const reportStorageError = (error: unknown) => {
@@ -83,8 +84,11 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
   const flushMessages = (): boolean => {
     if (!pending) return true;
     try {
-      const next = changeThread(localStorage, flowId, pending.id, expected, pending);
-      expected = pending;
+      const id = pending.id;
+      const next = changeThread(localStorage, flowId, id, expected, pending);
+      const saved = next.find((thread) => thread.id === id);
+      expected = threadRevision(saved);
+      savedTitle = saved?.title;
       pending = undefined;
       setThreads(next);
       setStorageError(false);
@@ -133,7 +137,7 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
     pending = {
       id: session.id,
       chatId,
-      title: pending?.title || expected?.title || getThreadTitle(messages),
+      title: pending?.title || savedTitle || getThreadTitle(messages),
       messages: safeMessages(messages),
       updatedAt: Date.now(),
     };
@@ -155,9 +159,11 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
   });
 
   const activateSession = (id: string, chatId: string, messages: MessageType[]) => {
-    expected = threads().find((thread) => thread.id === id);
+    const saved = threads().find((thread) => thread.id === id);
+    expected = threadRevision(saved);
+    savedTitle = saved?.title;
     setBusy(false);
-    setActive({ id, chatId, messages });
+    setActive({ id, chatId, messages: copyMessages(messages) });
     rememberSelection(id);
     setHistoryOpen(false);
   };
@@ -203,8 +209,13 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
     if (!previous) return;
     try {
       const updated = { ...previous, title };
-      setThreads(changeThread(localStorage, flowId, id, previous, updated));
-      if (id === activeId()) expected = updated;
+      const next = changeThread(localStorage, flowId, id, id === activeId() ? expected : threadRevision(previous), updated);
+      if (id === activeId()) {
+        const saved = next.find((thread) => thread.id === id);
+        expected = threadRevision(saved);
+        savedTitle = saved?.title;
+      }
+      setThreads(next);
       cancelRenaming();
     } catch (error) {
       reportStorageError(error);
@@ -216,7 +227,7 @@ export const ChatWorkspace = (props: ChatWorkspaceProps) => {
     const previous = threads().find((item) => item.id === thread.id);
     if (!previous) return;
     try {
-      const next = changeThread(localStorage, flowId, thread.id, previous, undefined);
+      const next = changeThread(localStorage, flowId, thread.id, thread.id === activeId() ? expected : threadRevision(previous), undefined);
       if (editingId() === thread.id) cancelRenaming();
       setThreads(next);
       if (thread.id === activeId()) {

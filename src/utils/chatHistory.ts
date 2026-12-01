@@ -29,6 +29,12 @@ export const safeMessages = (messages: MessageType[]): MessageType[] =>
       : {}),
   }));
 
+// A revision is the serialized state that was actually persisted, not a live
+// message object which can still be changed by the renderer or stream handlers.
+export const threadRevision = (thread: ChatThread | undefined): string | undefined => JSON.stringify(thread);
+
+export const copyMessages = (messages: MessageType[]): MessageType[] => JSON.parse(JSON.stringify(messages));
+
 export const sortThreads = (threads: ChatThread[]) => [...threads].sort((a, b) => b.updatedAt - a.updatedAt);
 
 // Never interpret a corrupt/unreadable archive as an empty one and overwrite it.
@@ -59,18 +65,21 @@ export const changeThread = (
   storage: Storage,
   flowId: string,
   id: string,
-  expected: ChatThread | undefined,
+  expectedRevision: string | undefined,
   next: ChatThread | undefined,
 ): ChatThread[] => {
   const current = readThreads(storage, flowId);
   const previous = current.find((thread) => thread.id === id);
-  if (JSON.stringify(previous) !== JSON.stringify(expected)) throw new Error('Chat changed in another tab');
+  if (threadRevision(previous) !== expectedRevision) throw new Error('Chat changed in another tab');
   if (next && (next.id !== id || current.some((thread) => thread.id !== id && thread.chatId === next.chatId))) {
     throw new Error('Chat session ID belongs to another conversation');
   }
   const updated = sortThreads([...current.filter((thread) => thread.id !== id), ...(next ? [next] : [])]);
-  storage.setItem(historyKey(flowId), JSON.stringify(updated));
-  return updated;
+  const serialized = JSON.stringify(updated);
+  storage.setItem(historyKey(flowId), serialized);
+  // Return a detached copy of exactly what was written. Do not retain nested
+  // objects from live messages in the saved archive.
+  return JSON.parse(serialized) as ChatThread[];
 };
 
 export const initializeHistory = (storage: Storage, flowId: string, freshId: () => string) => {
